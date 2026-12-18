@@ -7,8 +7,21 @@
 #include <math.h>
 #include "cminpackP.h"
 
+/* hybcore is the iteration of hybrj and hybrd (internal, declared in
+   cminpackP.h). It is hybrj's code, with the calls to the user function
+   replaced by two callbacks, so that hybrd can share it:
+   - fcn(data, n, x, fvec, iflag) evaluates the functions (iflag = 1) or lets
+     the user print the iterates (iflag = 0);
+   - jac(data, n, x, fvec, fjac, ldfjac, wa1, wa2) computes the Jacobian at x,
+     where fvec (input) holds the function values at x, used by finite
+     differences, and wa1 and wa2 (length n) are work arrays.
+   njev counts the calls to jac. jac_nfev is the number of function
+   evaluations per call to jac, added to nfev (msum for hybrd, 0 for hybrj).
+   The documentation below is that of hybrj (at the end of this file). */
+
 __cminpack_attr__
-int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x, real *
+int __cminpack_func__(hybcore)(cminpack_hybcore_fcn fcn, cminpack_hybcore_jac jac,
+	void *data, int jac_nfev, int n, real *x, real *
 	fvec, real *fjac, int ldfjac, real xtol, int
 	maxfev, real *diag, int mode, real factor, int
 	nprint, int *nfev, int *njev, real *r, 
@@ -137,7 +150,10 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
 /*         value of iflag. see description of fcn. otherwise, */
 /*         info is set as follows. */
 
-/*         info = 0   improper input parameters. */
+/*         info = 0   improper input parameters, or (cminpack) a */
+/*                    non-finite function value at the starting */
+/*                    point, or a non-finite jacobian with a */
+/*                    nonzero residual; see cminpack.h. */
 
 /*         info = 1   relative error between two consecutive iterates */
 /*                    is at most xtol. */
@@ -230,12 +246,18 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
 /*     evaluate the function at the starting point */
 /*     and calculate its norm. */
 
-    iflag = fcnder_nn(p, n, &x[1], &fvec[1], &fjac[fjac_offset], ldfjac, 1);
+    iflag = fcn(data, n, &x[1], &fvec[1], 1);
     *nfev = 1;
     if (iflag < 0) {
 	goto TERMINATE;
     }
     fnorm = __cminpack_func__(enorm)(n, &fvec[1]);
+
+/*     stop with info = 0 if the function value is not finite (#215). */
+
+    if (!(fnorm - fnorm == 0.)) {
+	goto TERMINATE;
+    }
 
 /*     initialize iteration counter and monitors. */
 
@@ -252,8 +274,10 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
 
 /*        calculate the jacobian matrix. */
 
-        iflag = fcnder_nn(p, n, &x[1], &fvec[1], &fjac[fjac_offset], ldfjac, 2);
+        iflag = jac(data, n, &x[1], &fvec[1], &fjac[fjac_offset], ldfjac,
+                    &wa1[1], &wa2[1]);
         ++(*njev);
+        *nfev += jac_nfev;
         if (iflag < 0) {
             goto TERMINATE;
         }
@@ -262,6 +286,20 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
 
         __cminpack_func__(qrfac)(n, n, &fjac[fjac_offset], ldfjac, FALSE_, iwa, 1,
               &wa1[1], &wa2[1], &wa3[1]);
+
+/*        stop if the jacobian is not finite (#215): then one of its */
+/*        column norms is not finite. at a zero residual, return the */
+/*        code of convergence (info = 1, as the tests below would); */
+/*        otherwise info = 0. */
+
+        for (j = 1; j <= n; ++j) {
+            if (!(wa2[j] - wa2[j] == 0.)) {
+                if (fnorm == 0.) {
+                    info = 1;
+                }
+                goto TERMINATE;
+            }
+        }
 
 /*        on the first iteration and if mode is 1, scale according */
 /*        to the norms of the columns of the initial jacobian. */
@@ -348,7 +386,7 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
             if (nprint > 0) {
                 iflag = 0;
                 if ((iter - 1) % nprint == 0) {
-                    iflag = fcnder_nn(p, n, &x[1], &fvec[1], &fjac[fjac_offset], ldfjac, 0);
+                    iflag = fcn(data, n, &x[1], &fvec[1], 0);
                 }
                 if (iflag < 0) {
                     goto TERMINATE;
@@ -376,7 +414,7 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
 
 /*           evaluate the function at x + p and calculate its norm. */
 
-            iflag = fcnder_nn(p, n, &wa2[1], &wa4[1], &fjac[fjac_offset], ldfjac, 1);
+            iflag = fcn(data, n, &wa2[1], &wa4[1], 1);
             ++(*nfev);
             if (iflag < 0) {
                 goto TERMINATE;
@@ -503,25 +541,29 @@ int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x
             }
 
 /*           calculate the rank one modification to the jacobian */
-/*           and update qtf if necessary. */
+/*           and update qtf if necessary. a non-finite function value */
+/*           at the trial point (#215) is a failed step: skip the */
+/*           update, which would make the factorization non-finite. */
 
-            for (j = 1; j <= n; ++j) {
-                sum = 0.;
-                for (i = 1; i <= n; ++i) {
-                    sum += fjac[i + j * fjac_dim1] * wa4[i];
+            if (fnorm1 - fnorm1 == 0.) {
+                for (j = 1; j <= n; ++j) {
+                    sum = 0.;
+                    for (i = 1; i <= n; ++i) {
+                        sum += fjac[i + j * fjac_dim1] * wa4[i];
+                    }
+                    wa2[j] = (sum - wa3[j]) / pnorm;
+                    wa1[j] = diag[j] * (diag[j] * wa1[j] / pnorm);
+                    if (ratio >= p0001) {
+                        qtf[j] = sum;
+                    }
                 }
-                wa2[j] = (sum - wa3[j]) / pnorm;
-                wa1[j] = diag[j] * (diag[j] * wa1[j] / pnorm);
-                if (ratio >= p0001) {
-                    qtf[j] = sum;
-                }
+
+/*              compute the qr factorization of the updated jacobian. */
+
+                __cminpack_func__(r1updt)(n, n, &r[1], lr, &wa1[1], &wa2[1], &wa3[1], &sing);
+                __cminpack_func__(r1mpyq)(n, n, &fjac[fjac_offset], ldfjac, &wa2[1], &wa3[1]);
+                __cminpack_func__(r1mpyq)(1, n, &qtf[1], 1, &wa2[1], &wa3[1]);
             }
-
-/*           compute the qr factorization of the updated jacobian. */
-
-            __cminpack_func__(r1updt)(n, n, &r[1], lr, &wa1[1], &wa2[1], &wa3[1], &sing);
-            __cminpack_func__(r1mpyq)(n, n, &fjac[fjac_offset], ldfjac, &wa2[1], &wa3[1]);
-            __cminpack_func__(r1mpyq)(1, n, &qtf[1], 1, &wa2[1], &wa3[1]);
 
 /*           end of the inner loop. */
 
@@ -540,12 +582,71 @@ TERMINATE:
 	info = iflag;
     }
     if (nprint > 0) {
-	fcnder_nn(p, n, &x[1], &fvec[1], &fjac[fjac_offset], ldfjac, 0);
+	fcn(data, n, &x[1], &fvec[1], 0);
     }
     return info;
 
 /*     last card of subroutine hybrj. */
 
-} /* hybrj_ */
+} /* hybcore_ */
 
 #undef p001
+
+/* hybrj: hybcore with the user function, which also computes the Jacobian. In
+   the CUDA port, the user function is the device function fcnder_nn, not an
+   argument. */
+
+typedef struct {
+#ifndef __CUDACC__
+    cminpack_funcder_nn fcnder_nn;
+#endif
+    void *p;
+    real *fjac;   /* fcnder_nn also receives fjac when iflag is 0 or 1 */
+    int ldfjac;
+} hybrj_data;
+
+__cminpack_attr__
+static int hybrj_fcn(void *data, int n, const real *x, real *fvec, int iflag)
+{
+    hybrj_data *d = (hybrj_data *)data;
+#ifndef __CUDACC__
+    cminpack_funcder_nn fcnder_nn = d->fcnder_nn;
+#endif
+
+    return fcnder_nn(d->p, n, x, fvec, d->fjac, d->ldfjac, iflag);
+}
+
+__cminpack_attr__
+static int hybrj_jac(void *data, int n, real *x, real *fvec, real *fjac,
+	int ldfjac, real *wa1, real *wa2)
+{
+    hybrj_data *d = (hybrj_data *)data;
+#ifndef __CUDACC__
+    cminpack_funcder_nn fcnder_nn = d->fcnder_nn;
+#endif
+
+    (void)wa1;
+    (void)wa2;
+    return fcnder_nn(d->p, n, x, fvec, fjac, ldfjac, 2);
+}
+
+__cminpack_attr__
+int __cminpack_func__(hybrj)(__cminpack_decl_fcnder_nn__ void *p, int n, real *x, real *
+	fvec, real *fjac, int ldfjac, real xtol, int
+	maxfev, real *diag, int mode, real factor, int
+	nprint, int *nfev, int *njev, real *r,
+	int lr, real *qtf, real *wa1, real *wa2,
+	real *wa3, real *wa4)
+{
+    hybrj_data data;
+
+#ifndef __CUDACC__
+    data.fcnder_nn = fcnder_nn;
+#endif
+    data.p = p;
+    data.fjac = fjac;
+    data.ldfjac = ldfjac;
+    return __cminpack_func__(hybcore)(hybrj_fcn, hybrj_jac, &data, 0, n, x,
+	fvec, fjac, ldfjac, xtol, maxfev, diag, mode, factor, nprint, nfev,
+	njev, r, lr, qtf, wa1, wa2, wa3, wa4);
+} /* hybrj_ */

@@ -14,8 +14,18 @@
 #ifndef __cminpack_blasint__
 #define __cminpack_blasint__ int
 #endif
-#if defined(__APPLE__) && defined(__cminpack_float__)
-/* Accelerate's Fortran BLAS returns double from single precision functions */
+/* sdot and snrm2 return double in Accelerate's Fortran BLAS (the f2c
+   convention) and float in the others (OpenBLAS, reference BLAS, ...).
+   CMake defines CMINPACK_BLAS_F2C to 1 for Accelerate and to 0 otherwise;
+   without it, the f2c convention is assumed on Apple platforms (#245). */
+#ifndef CMINPACK_BLAS_F2C
+#ifdef __APPLE__
+#define CMINPACK_BLAS_F2C 1
+#else
+#define CMINPACK_BLAS_F2C 0
+#endif
+#endif
+#if CMINPACK_BLAS_F2C && defined(__cminpack_float__)
 #define __cminpack_blasreal__ double
 #else
 #define __cminpack_blasreal__ __cminpack_real__
@@ -61,6 +71,77 @@ void __cminpack_lapack__(geqrf_)(
   __CLPK_integer *m, __CLPK_integer *n, __cminpack_real__ *a, __CLPK_integer * lda,
   __cminpack_real__ *tau, __cminpack_real__ *work, __CLPK_integer *lwork, __CLPK_integer *info);
 #endif
+
+/* CMINPACK_INTERNAL marks the functions below, shared between the source
+   files of the library but not part of the API: with GCC and Clang on ELF
+   and Mach-O, hidden visibility keeps them out of the shared library's
+   exported symbols. A DLL built with MSVC or MinGW exports only the
+   CMINPACK_EXPORT (and MINPACK_EXPORT) functions of cminpack.h and
+   minpack.h, so nothing is needed there. On Cygwin, ld auto-exports every
+   global of a DLL, these internals included: not handled. Static libraries
+   keep them as global symbols. */
+#if defined(__GNUC__) && !defined(_WIN32) && !defined(__CYGWIN__) && !defined(__CUDACC__)
+#define CMINPACK_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define CMINPACK_INTERNAL
+#endif
+
+/* lmcore and hybcore: the iterations shared by lmdif and lmder (in lmder.c),
+   and by hybrd and hybrj (in hybrj.c). Internal: not part of the API. The
+   callbacks are described in lmder.c and hybrj.c. lmcore also does the
+   bounded iteration of lmder_bc and lmdif_bc: lb, ub and wab are NULL for
+   lmder and lmdif. */
+typedef int (*cminpack_lmcore_fcn)(void *data, int m, int n,
+  const __cminpack_real__ *x, __cminpack_real__ *fvec, int iflag);
+typedef int (*cminpack_lmcore_jac)(void *data, int m, int n,
+  __cminpack_real__ *x, __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+  int ldfjac, __cminpack_real__ *wa);
+__cminpack_attr__ CMINPACK_INTERNAL
+int __cminpack_func__(lmcore)(cminpack_lmcore_fcn fcn, cminpack_lmcore_jac jac,
+  void *data, int jac_nfev, int m, int n, __cminpack_real__ *x,
+  __cminpack_real__ *fvec, __cminpack_real__ *fjac, int ldfjac,
+  __cminpack_real__ ftol, __cminpack_real__ xtol, __cminpack_real__ gtol,
+  int maxfev, __cminpack_real__ *diag, int mode, __cminpack_real__ factor,
+  int nprint, int *nfev, int *njev, int *ipvt, __cminpack_real__ *qtf,
+  __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+  __cminpack_real__ *wa4, const __cminpack_real__ *lb,
+  const __cminpack_real__ *ub, __cminpack_real__ *wab);
+__cminpack_attr__ CMINPACK_INTERNAL
+int __cminpack_func__(lmbc_check)(int n, const __cminpack_real__ *x,
+  const __cminpack_real__ *lb, const __cminpack_real__ *ub);
+__cminpack_attr__ CMINPACK_INTERNAL
+int __cminpack_func__(lmbc_frozen)(int j, const __cminpack_real__ *x,
+  const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+  const __cminpack_real__ *g);
+__cminpack_attr__ CMINPACK_INTERNAL
+__cminpack_real__ __cminpack_func__(lmbc_step)(int n,
+  const __cminpack_real__ *x, const __cminpack_real__ *lb,
+  const __cminpack_real__ *ub, const __cminpack_real__ *diag,
+  __cminpack_real__ delta, __cminpack_real__ deltap, __cminpack_real__ par,
+  __cminpack_real__ *fjac, int ldfjac, int *ipvt, __cminpack_real__ *qtf,
+  __cminpack_real__ fnorm, __cminpack_real__ epsmch, __cminpack_real__ *s,
+  __cminpack_real__ *xs, __cminpack_real__ *prered,
+  __cminpack_real__ *dirder, int *shortened, __cminpack_real__ *wab,
+  __cminpack_real__ *wa, __cminpack_real__ *wa4);
+/* with bounds, the longest step accepted from lmpar, as a multiple of its
+   radius: a longer one (only after the 10 iterations of lmpar) is scaled
+   back to this length */
+#define LMBC_PMAX 1.1
+
+typedef int (*cminpack_hybcore_fcn)(void *data, int n,
+  const __cminpack_real__ *x, __cminpack_real__ *fvec, int iflag);
+typedef int (*cminpack_hybcore_jac)(void *data, int n,
+  __cminpack_real__ *x, __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+  int ldfjac, __cminpack_real__ *wa1, __cminpack_real__ *wa2);
+__cminpack_attr__ CMINPACK_INTERNAL
+int __cminpack_func__(hybcore)(cminpack_hybcore_fcn fcn, cminpack_hybcore_jac jac,
+  void *data, int jac_nfev, int n, __cminpack_real__ *x,
+  __cminpack_real__ *fvec, __cminpack_real__ *fjac, int ldfjac,
+  __cminpack_real__ xtol, int maxfev, __cminpack_real__ *diag, int mode,
+  __cminpack_real__ factor, int nprint, int *nfev, int *njev,
+  __cminpack_real__ *r, int lr, __cminpack_real__ *qtf,
+  __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+  __cminpack_real__ *wa4);
 
 #include "minpackP.h"
 

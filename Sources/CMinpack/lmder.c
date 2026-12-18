@@ -2,13 +2,31 @@
 #include <math.h>
 #include "cminpackP.h"
 
+/* lmcore is the iteration of lmder and lmdif (internal, declared in
+   cminpackP.h). It is lmder's code, with the calls to the user function
+   replaced by two callbacks, so that lmdif can share it:
+   - fcn(data, m, n, x, fvec, iflag) evaluates the functions (iflag = 1) or
+     lets the user print the iterates (iflag = 0);
+   - jac(data, m, n, x, fvec, fjac, ldfjac, wa) computes the Jacobian at x,
+     where fvec (input) holds the function values at x, used by finite
+     differences, and wa (length m) is a work array.
+   njev counts the calls to jac. jac_nfev is the number of function
+   evaluations per call to jac, added to nfev (n for lmdif, 0 for lmder, and
+   0 for lmdif_bc, whose jac adds its evaluations to nfev itself).
+   lb, ub and wab are NULL, except for lmder_bc and lmdif_bc, where lb and ub
+   are the bounds (one may be NULL), x is in the box, and wab is a work array
+   of length 3*n; the bounded steps are in lmbc.c.
+   The documentation below is that of lmder (at the end of this file). */
+
 __cminpack_attr__
-int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, real *x, 
+int __cminpack_func__(lmcore)(cminpack_lmcore_fcn fcn, cminpack_lmcore_jac jac,
+	void *data, int jac_nfev, int m, int n, real *x,
 	real *fvec, real *fjac, int ldfjac, real ftol,
 	real xtol, real gtol, int maxfev, real *
 	diag, int mode, real factor, int nprint,
 	int *nfev, int *njev, int *ipvt, real *qtf, 
-	real *wa1, real *wa2, real *wa3, real *wa4)
+	real *wa1, real *wa2, real *wa3, real *wa4, const real *lb,
+	const real *ub, real *wab)
 {
     /* Initialized data */
 
@@ -29,9 +47,20 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
     int iflag;
     real delta = 0.;
     real ratio;
-    real fnorm, gnorm, pnorm, xnorm = 0., fnorm1, actred, dirder, 
+    real fnorm, gnorm, pnorm = 0., xnorm = 0., fnorm1, actred, dirder, 
 	    epsmch, prered;
     int info;
+    const int bounded = (lb != NULL || ub != NULL);
+    real prered_bc = 0., dirder_bc = 0.;
+    int shortened = 0;
+    /* with bounds, the LM step uses the radius min(delta, deltal), and */
+    /* deltal is binding when it is the smaller one and par > 0 */
+    real deltal = 0.;
+    int binding = 0, pscaled = 0;
+    /* with bounds, the radii of the first trial at the current point, and */
+    /* whether the trial step is accepted by a restart (see below) */
+    real delta0 = 0., deltal0 = 0.;
+    int first, restart = 0;
 
 /*     ********** */
 
@@ -152,7 +181,10 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
 /*         value of iflag. see description of fcn. otherwise, */
 /*         info is set as follows. */
 
-/*         info = 0  improper input parameters. */
+/*         info = 0  improper input parameters, or (cminpack) a */
+/*                   non-finite function value at the starting */
+/*                   point, or a non-finite jacobian with a */
+/*                   nonzero residual; see cminpack.h. */
 
 /*         info = 1  both actual and predicted relative reductions */
 /*                   in the sum of squares are at most ftol. */
@@ -237,12 +269,18 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
 /*     evaluate the function at the starting point */
 /*     and calculate its norm. */
 
-    iflag = fcnder_mn(p, m, n, x, fvec, fjac, ldfjac, 1);
+    iflag = fcn(data, m, n, x, fvec, 1);
     *nfev = 1;
     if (iflag < 0) {
 	goto TERMINATE;
     }
     fnorm = __cminpack_func__(enorm)(m, fvec);
+
+/*     stop with info = 0 if the function value is not finite (#215). */
+
+    if (!(fnorm - fnorm == 0.)) {
+	goto TERMINATE;
+    }
 
 /*     initialize levenberg-marquardt parameter and iteration counter. */
 
@@ -255,8 +293,9 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
 
 /*        calculate the jacobian matrix. */
 
-        iflag = fcnder_mn(p, m, n, x, fvec, fjac, ldfjac, 2);
+        iflag = jac(data, m, n, x, fvec, fjac, ldfjac, wa4);
         ++(*njev);
+        *nfev += jac_nfev;
         if (iflag < 0) {
             goto TERMINATE;
         }
@@ -266,10 +305,42 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
         if (nprint > 0) {
             iflag = 0;
             if ((iter - 1) % nprint == 0) {
-                iflag = fcnder_mn(p, m, n, x, fvec, fjac, ldfjac, 0);
+                iflag = fcn(data, m, n, x, fvec, 0);
             }
             if (iflag < 0) {
                 goto TERMINATE;
+            }
+        }
+
+/*        with bounds, compute the gradient and freeze the variables */
+/*        that it pushes against their bound (lmbc_frozen). */
+
+        if (bounded) {
+            for (j = 0; j < n; ++j) {
+                sum = 0.;
+                for (i = 0; i < m; ++i) {
+                    sum += fjac[i + j * ldfjac] * fvec[i];
+                }
+                wab[j] = sum;
+            }
+
+/*           stop if the gradient is not finite (#215), before */
+/*           lmbc_frozen zeroes a column: as below for the jacobian. */
+
+            for (j = 0; j < n; ++j) {
+                if (!(wab[j] - wab[j] == 0.)) {
+                    if (fnorm == 0.) {
+                        info = 4;
+                    }
+                    goto TERMINATE;
+                }
+            }
+            for (j = 0; j < n; ++j) {
+                if (__cminpack_func__(lmbc_frozen)(j, x, lb, ub, wab)) {
+                    for (i = 0; i < m; ++i) {
+                        fjac[i + j * ldfjac] = 0.;
+                    }
+                }
             }
         }
 
@@ -278,6 +349,20 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
         __cminpack_func__(qrfac)(m, n, fjac, ldfjac, TRUE_, ipvt, n,
               wa1, wa2, wa3);
 
+/*        stop if the jacobian is not finite (#215): then one of its */
+/*        column norms is not finite. at a zero residual, return the */
+/*        code of convergence (info = 4, as the gradient test below */
+/*        would); otherwise info = 0. */
+
+        for (j = 0; j < n; ++j) {
+            if (!(wa2[j] - wa2[j] == 0.)) {
+                if (fnorm == 0.) {
+                    info = 4;
+                }
+                goto TERMINATE;
+            }
+        }
+
 /*        on the first iteration and if mode is 1, scale according */
 /*        to the norms of the columns of the initial jacobian. */
 
@@ -285,7 +370,12 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
             if (mode != 2) {
                 for (j = 0; j < n; ++j) {
                     diag[j] = wa2[j];
-                    if (wa2[j] == 0.) {
+                    /* with bounds, the Jacobian may be very large on a */
+                    /* face, and diag never decreases: a variable that */
+                    /* starts on a bound gets 1, as for a zero column */
+                    if (wa2[j] == 0. ||
+                        (bounded && ((lb != NULL && x[j] == lb[j]) ||
+                                     (ub != NULL && x[j] == ub[j])))) {
                         diag[j] = 1.;
                     }
                 }
@@ -301,6 +391,23 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
             delta = factor * xnorm;
             if (delta == 0.) {
                 delta = factor;
+            }
+
+/*        with bounds, the radius of the LM step starts at delta, and with */
+/*        mode 1, the norm of the scaled x in the xtol test leaves out the */
+/*        variables whose scale is 1, the provisional scale of a variable */
+/*        on a bound (but delta above uses the whole norm). */
+
+            if (bounded) {
+                deltal = delta;
+                if (mode != 2) {
+                    for (j = 0; j < n; ++j) {
+                        if (diag[j] == 1.) {
+                            wa3[j] = 0.;
+                        }
+                    }
+                    xnorm = __cminpack_func__(enorm)(n, wa3);
+                }
             }
         }
 
@@ -356,20 +463,48 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
 
         if (mode != 2) {
             for (j = 0; j < n; ++j) {
+                /* with bounds, the Jacobian may be very large on a face */
+                /* (e.g. for sqrt(x[j]) with lb[j] = 0); since diag never */
+                /* decreases, do not let it grow while x[j] is on a bound */
+                if (bounded && ((lb != NULL && x[j] == lb[j]) ||
+                                (ub != NULL && x[j] == ub[j]))) {
+                    continue;
+                }
                 /* Computing MAX */
                 d1 = diag[j], d2 = wa2[j];
                 diag[j] = max(d1,d2);
+            }
+
+/*           with bounds, if diag grew, scale the radii by the growth of */
+/*           |D s|, where s (in wab + n) is the last step and pnorm its */
+/*           |D s| with the previous diag. this keeps the trust region */
+/*           as large along s in the units of x. */
+
+            if (bounded && iter > 1 && pnorm > 0.) {
+                for (j = 0; j < n; ++j) {
+                    wa3[j] = diag[j] * wab[n + j];
+                }
+                temp = __cminpack_func__(enorm)(n, wa3) / pnorm;
+                if (temp > 1.) {
+                    delta *= temp;
+                    deltal *= temp;
+                    par /= temp * temp;
+                }
             }
         }
 
 /*        beginning of the inner loop. */
 
+        first = 1;
         do {
 
-/*           determine the levenberg-marquardt parameter. */
+/*           determine the levenberg-marquardt parameter (with bounds, */
+/*           for the radius min(delta, deltal)). */
 
-            __cminpack_func__(lmpar)(n, fjac, ldfjac, ipvt, diag, qtf, delta,
+            __cminpack_func__(lmpar)(n, fjac, ldfjac, ipvt, diag, qtf,
+                  bounded ? min(delta,deltal) : delta,
                   &par, wa1, wa2, wa3, wa4);
+            binding = bounded && deltal < delta && par > 0.;
 
 /*           store the direction p and x + p. calculate the norm of p. */
 
@@ -380,15 +515,54 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
             }
             pnorm = __cminpack_func__(enorm)(n, wa3);
 
+/*           with bounds, a step longer than LMBC_PMAX = 1.1 times its */
+/*           radius (only after the 10 iterations of lmpar) is scaled */
+/*           back to that length, and counts as shortened. */
+
+            pscaled = 0;
+            if (bounded) {
+                temp = (real)LMBC_PMAX * min(delta,deltal);
+                if (pnorm > temp) {
+                    temp /= pnorm;
+                    for (j = 0; j < n; ++j) {
+                        wa1[j] *= temp;
+                        wa2[j] = x[j] + wa1[j];
+                    }
+                    pnorm *= temp;
+                    pscaled = 1;
+                }
+            }
+
 /*           on the first iteration, adjust the initial step bound. */
 
             if (iter == 1) {
                 delta = min(delta,pnorm);
+                if (bounded) {
+                    deltal = min(deltal,pnorm);
+                }
+            }
+            if (first) {
+                delta0 = delta;
+                deltal0 = deltal;
+                first = 0;
+            }
+
+/*           with bounds, take a step that stays in the box (lmbc_step). */
+
+            if (bounded) {
+                pnorm = __cminpack_func__(lmbc_step)(n, x, lb, ub, diag,
+                                  delta, min(delta,deltal), par, fjac, ldfjac,
+                                  ipvt, qtf, fnorm, epsmch, wa1, wa2,
+                                  &prered_bc, &dirder_bc, &shortened, wab,
+                                  wa3, wa4);
+                if (pscaled) {
+                    shortened = 1;
+                }
             }
 
 /*           evaluate the function at x + p and calculate its norm. */
 
-            iflag = fcnder_mn(p, m, n, wa2, wa4, fjac, ldfjac, 1);
+            iflag = fcn(data, m, n, wa2, wa4, 1);
             ++(*nfev);
             if (iflag < 0) {
                 goto TERMINATE;
@@ -420,6 +594,13 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
             prered = temp1 * temp1 + temp2 * temp2 / p5;
             dirder = -(temp1 * temp1 + temp2 * temp2);
 
+/*           with bounds, use those of the step taken (lmbc_step). */
+
+            if (bounded) {
+                prered = prered_bc;
+                dirder = dirder_bc;
+            }
+
 /*           compute the ratio of the actual to the predicted */
 /*           reduction. */
 
@@ -436,29 +617,82 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
                 } else {
                     temp = p5 * dirder / (dirder + p5 * actred);
                 }
-                if (p1 * fnorm1 >= fnorm || temp < p1) {
+                /* written so that a NaN fnorm1 (#215) shrinks as much */
+                /* as a large one */
+                if (!(p1 * fnorm1 < fnorm) || temp < p1) {
                     temp = p1;
                 }
                 /* Computing MIN */
                 d1 = pnorm / p1;
+                /* with bounds, the same rule for deltal */
+                if (bounded) {
+                    deltal = temp * min(deltal,d1);
+                }
                 delta = temp * min(delta,d1);
                 par /= temp;
             } else {
                 if (par == 0. || ratio >= p75) {
-                    delta = pnorm / p5;
+                    if (!bounded) {
+                        delta = pnorm / p5;
+                    } else if (shortened) {
+                        /* a step shortened by lmbc_step must not shrink */
+                        /* delta, but deltal follows the step, so that the */
+                        /* next LM step is more likely to fit in the box */
+                        if (pnorm / p5 > delta) {
+                            delta = pnorm / p5;
+                        }
+                        deltal = max(pnorm / p5, p5 * deltal);
+                    } else if (binding) {
+                        /* deltal limited the step: keep delta */
+                        deltal = pnorm / p5;
+                    } else {
+                        delta = pnorm / p5;
+                        deltal = delta;
+                    }
                     par = p5 * par;
                 }
+                /* otherwise, delta and deltal are kept */
+            }
+            if (bounded && deltal > delta) {
+                deltal = delta;
+            }
+
+/*           with bounds, a restart instead of the xtol stop: if the radius */
+/*           has fallen to the xtol threshold through rejected trials, but */
+/*           this one decreased the sum of squares (and the ftol test does */
+/*           not stop the solver), the trial point is accepted, and the */
+/*           radii are those of the first trial at the previous point */
+/*           (docs/box-constraints.md, "The restart"). */
+
+            restart = bounded && ratio < p0001 && actred > 0. &&
+                prered > 0. && delta <= xtol * xnorm &&
+                !(fabs(actred) <= ftol && prered <= ftol);
+            if (restart) {
+                delta = delta0;
+                deltal = deltal0;
             }
 
 /*           test for successful iteration. */
 
-            if (ratio >= p0001) {
+            if (ratio >= p0001 || restart) {
 
 /*           successful iteration. update x, fvec, and their norms. */
 
                 for (j = 0; j < n; ++j) {
                     x[j] = wa2[j];
                     wa2[j] = diag[j] * x[j];
+                }
+
+/*              with bounds, keep the step for the scaling of the radii, */
+/*              and leave the provisional scales out of xnorm (above). */
+
+                if (bounded) {
+                    for (j = 0; j < n; ++j) {
+                        wab[n + j] = wa1[j];
+                        if (mode != 2 && diag[j] == 1.) {
+                            wa2[j] = 0.;
+                        }
+                    }
                 }
                 for (i = 0; i < m; ++i) {
                     fvec[i] = wa4[i];
@@ -503,7 +737,7 @@ int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, 
 
 /*           end of the inner loop. repeat if iteration unsuccessful. */
 
-        } while (ratio < p0001);
+        } while (ratio < p0001 && !restart);
 
 /*        end of the outer loop. */
 
@@ -516,11 +750,100 @@ TERMINATE:
 	info = iflag;
     }
     if (nprint > 0) {
-	fcnder_mn(p, m, n, x, fvec, fjac, ldfjac, 0);
+	fcn(data, m, n, x, fvec, 0);
     }
     return info;
 
 /*     last card of subroutine lmder. */
 
+} /* lmcore_ */
+
+/* lmder: lmcore with the user function, which also computes the Jacobian. In
+   the CUDA port, the user function is the device function fcnder_mn, not an
+   argument. */
+
+typedef struct {
+#ifndef __CUDACC__
+    cminpack_funcder_mn fcnder_mn;
+#endif
+    void *p;
+    real *fjac;   /* fcnder_mn also receives fjac when iflag is 0 or 1 */
+    int ldfjac;
+} lmder_data;
+
+__cminpack_attr__
+static int lmder_fcn(void *data, int m, int n, const real *x, real *fvec,
+	int iflag)
+{
+    lmder_data *d = (lmder_data *)data;
+#ifndef __CUDACC__
+    cminpack_funcder_mn fcnder_mn = d->fcnder_mn;
+#endif
+
+    return fcnder_mn(d->p, m, n, x, fvec, d->fjac, d->ldfjac, iflag);
+}
+
+__cminpack_attr__
+static int lmder_jac(void *data, int m, int n, real *x, real *fvec,
+	real *fjac, int ldfjac, real *wa)
+{
+    lmder_data *d = (lmder_data *)data;
+#ifndef __CUDACC__
+    cminpack_funcder_mn fcnder_mn = d->fcnder_mn;
+#endif
+
+    (void)wa;
+    return fcnder_mn(d->p, m, n, x, fvec, fjac, ldfjac, 2);
+}
+
+__cminpack_attr__
+int __cminpack_func__(lmder)(__cminpack_decl_fcnder_mn__ void *p, int m, int n, real *x,
+	real *fvec, real *fjac, int ldfjac, real ftol,
+	real xtol, real gtol, int maxfev, real *
+	diag, int mode, real factor, int nprint,
+	int *nfev, int *njev, int *ipvt, real *qtf,
+	real *wa1, real *wa2, real *wa3, real *wa4)
+{
+    lmder_data data;
+
+#ifndef __CUDACC__
+    data.fcnder_mn = fcnder_mn;
+#endif
+    data.p = p;
+    data.fjac = fjac;
+    data.ldfjac = ldfjac;
+    return __cminpack_func__(lmcore)(lmder_fcn, lmder_jac, &data, 0, m, n,
+	x, fvec, fjac, ldfjac, ftol, xtol, gtol, maxfev, diag, mode, factor,
+	nprint, nfev, njev, ipvt, qtf, wa1, wa2, wa3, wa4, NULL, NULL, NULL);
 } /* lmder_ */
 
+/* lmder_bc: lmder with bounds lb <= x <= ub (see cminpack.h). */
+
+__cminpack_attr__
+int __cminpack_func__(lmder_bc)(__cminpack_decl_fcnder_mn__ void *p, int m,
+	int n, real *x, const real *lb, const real *ub, real *fvec,
+	real *fjac, int ldfjac, real ftol, real xtol, real gtol, int maxfev,
+	real *diag, int mode, real factor, int nprint, int *nfev, int *njev,
+	int *ipvt, real *qtf, real *wa1, real *wa2, real *wa3, real *wa4,
+	real *wab)
+{
+    lmder_data data;
+    int finite;
+
+    *nfev = 0;
+    *njev = 0;
+    finite = __cminpack_func__(lmbc_check)(n, x, lb, ub);
+    if (finite < 0 || (finite && wab == NULL)) {
+        return 0;
+    }
+#ifndef __CUDACC__
+    data.fcnder_mn = fcnder_mn;
+#endif
+    data.p = p;
+    data.fjac = fjac;
+    data.ldfjac = ldfjac;
+    return __cminpack_func__(lmcore)(lmder_fcn, lmder_jac, &data, 0, m, n,
+	x, fvec, fjac, ldfjac, ftol, xtol, gtol, maxfev, diag, mode, factor,
+	nprint, nfev, njev, ipvt, qtf, wa1, wa2, wa3, wa4,
+	finite ? lb : NULL, finite ? ub : NULL, finite ? wab : NULL);
+} /* lmder_bc */

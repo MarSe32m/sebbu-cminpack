@@ -12,8 +12,9 @@
    __cminpack_long_double__ for long double (requires compiler support)
    __cminpack_double__ for double
    __cminpack_float__ for float
-   __cminpack_half__ for half from the OpenEXR library (in this case, you must
-                     compile cminpack with a C++ compiler)
+   __cminpack_half__ for half from Imath or OpenEXR (in this case, you must
+                     compile cminpack and the program using it with a C++
+                     compiler, against the same Imath)
 */
 #ifdef __cminpack_long_double__
 #define __cminpack_real__ long double
@@ -28,13 +29,29 @@
 #endif
 
 #ifdef __cminpack_half__
+#ifndef __cplusplus
+#error "__cminpack_half__ requires a C++ compiler (half is a C++ class)"
+#endif
+/* OpenEXR 2 installs OpenEXR/half.h, Imath 3 installs Imath/half.h */
+#if defined(__has_include)
+#if __has_include(<OpenEXR/half.h>)
 #include <OpenEXR/half.h>
+#else
+#include <Imath/half.h>
+#endif
+#else
+#include <OpenEXR/half.h>
+#endif
 #define __cminpack_real__ half
 #endif
 
-#ifdef __cplusplus
+/* C linkage, except for half: the half variant has no use for C linkage,
+   since C cannot use its return type, the C++ class half (MSVC C4190 warns
+   about such functions). Its symbols have C++ linkage and are mangled with
+   half's namespace. */
+#if defined(__cplusplus) && !defined(__cminpack_half__)
 extern "C" {
-#endif /* __cplusplus */
+#endif
 
 /* Symbol visibility for Windows DLLs.
 
@@ -204,6 +221,19 @@ __cminpack_type_fcnderstr_mn__(void *p, int m, int n, const __cminpack_real__ *x
 /* MINPACK functions: */
 /* the info parameter was removed from most functions: the return */
 /* value of the function is used instead. */
+/* In the solvers (hybrd, hybrj, lmdif, lmder, lmstr, their short forms */
+/* and the _bc versions), info = 0 also means that the function value at */
+/* the starting point, or a Jacobian at any iterate, is not finite (NaN */
+/* or infinite); for lmdif and hybrd, a non-finite Jacobian means a */
+/* non-finite function value at a forward-difference point. At a zero */
+/* residual, a non-finite Jacobian returns the usual code of a zero */
+/* residual instead (info = 4 for lmdif, lmder and lmstr, 1 for hybrd */
+/* and hybrj). A non-finite function value at a later trial point is */
+/* treated as a failed step: the solver shrinks its step towards the last */
+/* finite point, and stops with one of the usual termination codes. This */
+/* C version checks these, unlike FORTRAN MINPACK and the f2c version; the */
+/* checks need IEEE semantics, and are removed by -ffast-math or */
+/* -ffinite-math-only. */
 /* The argument 'p' can be used to store extra function parameters, thus */
 /* avoiding the use of global variables. You can also think of it as a */
 /* 'this' pointer a la C++. */
@@ -287,6 +317,68 @@ int CMINPACK_EXPORT __cminpack_func__(lmder)( __cminpack_decl_fcnder_mn__
 	      __cminpack_real__ *qtf, __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
 	      __cminpack_real__ *wa4 );
 
+/* the same four functions with bounds lb <= x <= ub on the variables (and
+   lmstr1_bc and lmstr_bc below):
+   lb, ub: arrays of n bounds, or NULL for no bound on that side. An element
+     may be -HUGE_VAL/HUGE_VAL (or -INFINITY/INFINITY) for no bound on one
+     variable, and lb[j] == ub[j] keeps x[j] fixed. If no bound is finite,
+     the result is that of lmdif/lmder.
+   x: on input, a starting point in the box.
+   wab: work array of length 3*n (unused if no bound is finite).
+   lwa >= m*n + 8*n + m for lmdif1_bc, lwa >= 8*n + m for lmder1_bc.
+   The function is never evaluated outside the box, and the iterates may be
+   exactly on a bound, so the Jacobian must be finite there (e.g. for
+   sqrt(x[j]) with lb[j] = 0, return a derivative with a moderate cap,
+   such as 1/(2*sqrt(max(x[j], sqrt(eps)))) with eps the machine precision;
+   lmdif_bc needs no cap). With
+   mode = 1, the scaling of x[j] does not grow while x[j] is on a bound, and
+   is 1 at the first iteration if x[j] starts on a bound, but a Jacobian
+   that is very large near a face can still slow the solver, or stop it at
+   a wrong point; mode = 2 can help, though not in every case, or move the
+   bound off the singularity. The other arguments and the
+   return value are those of lmdif1, lmdif, lmder1 and lmder; the return
+   value is also 0 if some x[j] is not in [lb[j], ub[j]] (this rejects
+   lb[j] > ub[j] and NaN bounds), or if wab is NULL and some bound is
+   finite, and then the function is not called. covar and covar1 work on the returned fjac and ipvt, but they
+   report a zero variance for a variable frozen on a bound (or fixed),
+   which is not an uncertainty estimate. */
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmdif1_bc)( __cminpack_decl_fcn_mn__
+	       void *p, int m, int n, __cminpack_real__ *x,
+	       const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	       __cminpack_real__ *fvec, __cminpack_real__ tol,
+	       int *iwa, __cminpack_real__ *wa, int lwa );
+
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmdif_bc)( __cminpack_decl_fcn_mn__
+	      void *p, int m, int n, __cminpack_real__ *x,
+	      const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	      __cminpack_real__ *fvec, __cminpack_real__ ftol,
+	      __cminpack_real__ xtol, __cminpack_real__ gtol, int maxfev, __cminpack_real__ epsfcn,
+	      __cminpack_real__ *diag, int mode, __cminpack_real__ factor, int nprint,
+	      int *nfev, __cminpack_real__ *fjac, int ldfjac, int *ipvt,
+	      __cminpack_real__ *qtf, __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+	      __cminpack_real__ *wa4, __cminpack_real__ *wab );
+
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmder1_bc)( __cminpack_decl_fcnder_mn__
+	       void *p, int m, int n, __cminpack_real__ *x,
+	       const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	       __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+	       int ldfjac, __cminpack_real__ tol, int *ipvt,
+	       __cminpack_real__ *wa, int lwa );
+
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmder_bc)( __cminpack_decl_fcnder_mn__
+	      void *p, int m, int n, __cminpack_real__ *x,
+	      const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	      __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+	      int ldfjac, __cminpack_real__ ftol, __cminpack_real__ xtol, __cminpack_real__ gtol,
+	      int maxfev, __cminpack_real__ *diag, int mode, __cminpack_real__ factor,
+	      int nprint, int *nfev, int *njev, int *ipvt,
+	      __cminpack_real__ *qtf, __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+	      __cminpack_real__ *wa4, __cminpack_real__ *wab );
+
 /* minimize the sum of the squares of nonlinear functions in N
    variables by a modification of the Levenberg-Marquardt algorithm
    (user-supplied Jacobian, minimal storage) */
@@ -306,7 +398,27 @@ int CMINPACK_EXPORT __cminpack_func__(lmstr)(  __cminpack_decl_fcnderstr_mn__ vo
 	      int nprint, int *nfev, int *njev, int *ipvt,
 	      __cminpack_real__ *qtf, __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
 	      __cminpack_real__ *wa4 );
- 
+
+/* lmstr1 and lmstr with bounds lb <= x <= ub, as lmder1_bc and lmder_bc
+   above: lwa >= 8*n + m for lmstr1_bc. */
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmstr1_bc)( __cminpack_decl_fcnderstr_mn__ void *p,
+	       int m, int n, __cminpack_real__ *x,
+	       const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	       __cminpack_real__ *fvec, __cminpack_real__ *fjac, int ldfjac,
+	       __cminpack_real__ tol, int *ipvt, __cminpack_real__ *wa, int lwa );
+
+__cminpack_attr__
+int CMINPACK_EXPORT __cminpack_func__(lmstr_bc)( __cminpack_decl_fcnderstr_mn__ void *p,
+	      int m, int n, __cminpack_real__ *x,
+	      const __cminpack_real__ *lb, const __cminpack_real__ *ub,
+	      __cminpack_real__ *fvec, __cminpack_real__ *fjac,
+	      int ldfjac, __cminpack_real__ ftol, __cminpack_real__ xtol, __cminpack_real__ gtol,
+	      int maxfev, __cminpack_real__ *diag, int mode, __cminpack_real__ factor,
+	      int nprint, int *nfev, int *njev, int *ipvt,
+	      __cminpack_real__ *qtf, __cminpack_real__ *wa1, __cminpack_real__ *wa2, __cminpack_real__ *wa3,
+	      __cminpack_real__ *wa4, __cminpack_real__ *wab );
+
 __cminpack_attr__
 void CMINPACK_EXPORT __cminpack_func__(chkder)( int m, int n, const __cminpack_real__ *x, __cminpack_real__ *fvec, __cminpack_real__ *fjac,
 	       int ldfjac, __cminpack_real__ *xp, __cminpack_real__ *fvecp, int mode,
@@ -385,9 +497,9 @@ __cminpack_attr__
 void CMINPACK_EXPORT __cminpack_func__(rwupdt)(int n, __cminpack_real__ *r, int ldr, 
              const __cminpack_real__ *w, __cminpack_real__ *b, __cminpack_real__ *alpha, __cminpack_real__ *cos, 
              __cminpack_real__ *sin);
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(__cminpack_half__)
 }
-#endif /* __cplusplus */
+#endif /* __cplusplus && !__cminpack_half__ */
 
 
 #endif /* __CMINPACK_H__ */
